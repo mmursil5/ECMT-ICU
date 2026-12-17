@@ -5,7 +5,7 @@ from __future__ import annotations
 import torch
 from torch import nn
 
-from feature_transformer import FeatureTokenizer, ResidualBlock, transformer
+from .feature_transformer import FeatureTokenizer, ResidualBlock, transformer
 
 
 class SharedPrivateFTTransformer(nn.Module):

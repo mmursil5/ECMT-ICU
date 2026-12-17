@@ -3,12 +3,34 @@
 from __future__ import annotations
 
 import argparse
+import sys
 from pathlib import Path
+
+import yaml
+
+
+def _config_args(path, parser):
+    try:
+        settings = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as exc:
+        parser.error(str(exc))
+    if not isinstance(settings, dict):
+        parser.error("The configuration must be a mapping of option names to values.")
+    args = []
+    for key, value in settings.items():
+        if value is None or value is False:
+            continue
+        args.append(f"--{key}")
+        if value is not True:
+            args.extend(map(str, value if isinstance(value, list) else [value]))
+    return args
 
 
 def arguments():
+    config = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    config.add_argument("--config", type=Path, help="Path to a YAML configuration file.")
     p = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+        parents=[config], description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     p.add_argument("--excel_path", required=True, help="Path to an analysis-ready Excel workbook.")
     p.add_argument("--sheet_name", default="Sheet1")
@@ -58,7 +80,12 @@ def arguments():
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--threads", type=int, default=4)
     p.add_argument("--device", default="auto", help="auto, cpu, cuda, or mps")
-    a = p.parse_args()
+    options, argv = config.parse_known_args()
+    path = options.config if len(sys.argv) > 1 else Path("config.yaml")
+    if path is not None:
+        argv = _config_args(path, p) + argv
+    a = p.parse_args(argv)
+    del a.config
     positive = [
         a.epochs,
         a.batch_size,

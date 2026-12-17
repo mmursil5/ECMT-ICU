@@ -9,3 +9,4 @@ matplotlib==3.10.8
 seaborn==0.13.2
 networkx==3.7
 causal-learn==0.1.4.3
+PyYAML==6.0.3

@@ -1,0 +1,13 @@
+# Set the path to your local ICU workbook.
+excel_path: null
+sheet_name: Sheet1
+outcome_columns: [mortality, prolonged_stay, organ_support]
+output_dir: icu_multitask_outputs
+
+epochs: 30
+batch_size: 64
+learning_rate: 0.0003
+graph_method: pc
+clinical_constraints: null
+shap_method: permutation
+seed: 42

@@ -10,7 +10,7 @@ import torch
 from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
 
-from ecmt_icu import MultitaskBCE, SharedPrivateFTTransformer
+from .model import MultitaskBCE, SharedPrivateFTTransformer
 
 LOG = logging.getLogger("icu")
 

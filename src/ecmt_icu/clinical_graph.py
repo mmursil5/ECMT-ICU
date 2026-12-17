@@ -11,8 +11,8 @@ import numpy as np
 import pandas as pd
 from scipy.stats import spearmanr
 
-from plotting import plt, save_figure
-from utils import slug
+from .plotting import plt, save_figure
+from .utils import slug
 
 LOG = logging.getLogger("icu")
 

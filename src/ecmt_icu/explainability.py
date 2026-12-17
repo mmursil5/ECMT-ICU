@@ -8,9 +8,9 @@ import numpy as np
 import pandas as pd
 import seaborn as sns
 
-from plotting import plt, save_figure
-from train import predict_components
-from utils import slug
+from .plotting import plt, save_figure
+from .train import predict_components
+from .utils import slug
 
 LOG = logging.getLogger("icu")
 

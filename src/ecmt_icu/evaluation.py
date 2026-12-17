@@ -19,8 +19,8 @@ from sklearn.metrics import (
     roc_curve,
 )
 
-from plotting import plt, save_figure
-from utils import slug
+from .plotting import plt, save_figure
+from .utils import slug
 
 METRICS = ["accuracy", "precision", "recall", "f1", "auroc", "brier"]
 

@@ -1,6 +1,6 @@
 # Clinically Constrained Graph-Guided and Explainable Multitask Deep Learning for Early ICU Risk Stratification
 
-**ECMT-ICU** jointly predicts in-hospital mortality, prolonged ICU stay, and the need for organ support. A shared FT-Transformer learns patterns across the three outcomes. Each outcome also has a private Transformer that uses a clinically constrained graph to guide attention.
+**ECMT-ICU** jointly predicts in-hospital mortality, prolonged ICU stay, and the need for organ support. A shared FT-Transformer learns patterns across the three outcomes. Each outcome also has a outcome-specific branch that uses a clinically constrained graph to guide attention.
 
 ## Features
 

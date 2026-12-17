@@ -14,13 +14,22 @@
 
 ### Installation
 
-Use Python 3.12 and run the following commands.
+Use Python 3.12. If you already have a local copy of this repository, open its directory and skip the clone step. For a new copy, run the following commands from the parent directory.
 
 ```bash
-git clone https://github.com/mmursil5/ECMT-ICU.git
-cd ECMT-ICU
-python -m pip install .
+git clone https://github.com/mmursil5/ECMT-ICU.git && cd ECMT-ICU
 ```
+
+From the directory containing `pyproject.toml`, create and activate a virtual environment on macOS or Linux.
+
+```bash
+python3.12 -m venv .venv &&
+source .venv/bin/activate &&
+python -m pip install . &&
+python main.py --help
+```
+
+In a new terminal session, run `source .venv/bin/activate` from the repository directory before using `python`.
 
 ### How to Run
 

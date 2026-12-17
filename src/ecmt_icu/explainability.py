@@ -1,4 +1,4 @@
-"""Shapley attributions for the total, shared and gated private logits."""
+"""Full-OOF logit SHAP and shared/private latent representation sensitivity."""
 
 from __future__ import annotations
 
@@ -7,12 +7,71 @@ import logging
 import numpy as np
 import pandas as pd
 import seaborn as sns
+import torch
 
 from .plotting import plt, save_figure
 from .train import predict_components
 from .utils import slug
 
 LOG = logging.getLogger("icu")
+
+
+def representation_sensitivity(model, samples, background, features, tasks, device, fold, out):
+    """Replace one feature at a time with training-background values.
+
+    Measure mean per-patient RMS change in the shared latent and each private
+    latent, before their output heads. Average over every sampled background
+    donor. Divide by each pathway's training-background RMS spread for a
+    dimensionless comparison. These are representation perturbation responses,
+    not SHAP values, directional effects, or identified causal effects.
+    """
+    pathways = ["shared"] + [f"private:{task}" for task in tasks]
+    modules = [model.shared_projection] + list(model.private_blocks)
+    captured, handles = {}, []
+
+    def capture(name):
+        def hook(module, inputs, output):
+            captured[name] = output.detach().cpu().numpy()
+        return hook
+
+    def representations(data):
+        chunks = []
+        with torch.no_grad():
+            for start in range(0, len(data), 256):
+                captured.clear()
+                model(torch.as_tensor(data[start:start + 256], dtype=torch.float32, device=device))
+                chunks.append(np.stack([captured[name] for name in pathways], axis=1))
+        return np.concatenate(chunks)
+
+    model.eval()
+    try:
+        for name, module in zip(pathways, modules):
+            handles.append(module.register_forward_hook(capture(name)))
+        baseline = representations(samples)
+        reference = representations(background)
+        spread = np.sqrt(np.mean((reference - reference.mean(axis=0)) ** 2, axis=(0, 2)))
+        n_background = len(background)
+        baseline = np.repeat(baseline, n_background, axis=0)
+        rows = []
+        for j, feature in enumerate(features):
+            perturbed = np.repeat(samples, n_background, axis=0)
+            perturbed[:, j] = np.tile(background[:, j], len(samples))
+            change = np.sqrt(np.mean((representations(perturbed) - baseline) ** 2, axis=2)).mean(axis=0)
+            for k, pathway in enumerate(pathways):
+                rows.append({
+                    "fold": fold,
+                    "feature": feature,
+                    "pathway": pathway,
+                    "mean_rms_change": float(change[k]),
+                    "reference_rms_spread": float(spread[k]),
+                    "relative_rms_change": float(change[k] / spread[k]) if spread[k] > 1e-7 else np.nan,
+                })
+    finally:
+        for handle in handles:
+            handle.remove()
+    result = pd.DataFrame(rows)
+    result.to_csv(out / "representation_sensitivity.csv", index=False)
+    return result
 
 
 def permutation_shap(predict, background, samples, permutations, seed):
@@ -84,7 +143,10 @@ def explain_fold(model, train_x, test_x, rows, features, a, device, fold, out):
     )
     residual = np.max(np.abs(values.sum(1) + expected - predict(samples)))
     LOG.info("Fold %d SHAP local-accuracy max residual %.3g", fold, residual)
-    return values, samples
+    sensitivity = representation_sensitivity(
+        model, samples, bg, features, a.outcome_columns, device, fold, out
+    )
+    return values, samples, sensitivity
 
 
 def beeswarm(values, feature_values, features, title, path, seed):
@@ -184,3 +246,35 @@ def plot_importance(all_values, all_x, features, tasks, out, seed):
     overlap["common_overlap_min"] = normalized.min(axis=1)
     overlap["task_specific_spread"] = normalized.max(axis=1) - normalized.min(axis=1)
     overlap.to_csv(out / "cross_task_importance_overlap.csv")
+
+
+def plot_representation_sensitivity(all_sensitivity, features, tasks, out):
+    """Summarize fold-local perturbation responses; NaN means no reference spread."""
+    folds = pd.concat(all_sensitivity, ignore_index=True)
+    folds.to_csv(out / "representation_sensitivity_folds.csv", index=False)
+    summary = (
+        folds.groupby(["feature", "pathway"])
+        .agg(
+            mean_rms_change=("mean_rms_change", "mean"),
+            relative_rms_change_mean=("relative_rms_change", "mean"),
+            relative_rms_change_std=("relative_rms_change", "std"),
+            valid_folds=("relative_rms_change", "count"),
+        )
+        .reset_index()
+    )
+    summary.to_csv(out / "representation_sensitivity_summary.csv", index=False)
+    heat = summary.pivot(
+        index="feature", columns="pathway", values="relative_rms_change_mean"
+    ).reindex(index=features, columns=["shared"] + [f"private:{task}" for task in tasks])
+    heat.to_csv(out / "representation_sensitivity_heatmap.csv")
+    plt.figure(figsize=(11, max(5, len(features) * 0.36)))
+    # A constant reference pathway has undefined relative sensitivity, shown gray.
+    plt.gca().set_facecolor("#dddddd")
+    sns.heatmap(
+        heat, mask=heat.isna(), cmap="mako", vmin=0, annot=True, fmt=".2f",
+        cbar_kws={"label": "Mean latent RMS change / training-reference RMS spread"},
+    )
+    plt.xlabel("Representation pathway")
+    plt.ylabel("Predictor replaced with training-background values")
+    plt.title("Representation-sensitivity analysis\nFull-OOF sample; gray = undefined reference spread")
+    save_figure(out / "representation_sensitivity_heatmap")

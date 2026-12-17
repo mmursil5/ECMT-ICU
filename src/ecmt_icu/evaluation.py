@@ -1,4 +1,4 @@
-"""Discrimination, classification and calibration for both evaluation populations."""
+"""Discrimination, classification and calibration for full out-of-fold predictions."""
 
 from __future__ import annotations
 
@@ -57,52 +57,49 @@ def calibration_statistics(y, p):
 
 def plot_evaluation(predictions, tasks, out):
     calibration_rows = []
-    for population in ["full_oof", "balanced_subset"]:
-        data = (
-            predictions if population == "full_oof" else predictions[predictions.balanced_selected]
+    population = "full_oof"
+    for task in tasks:
+        subset = predictions[predictions.task == task]
+        y, p = subset.y_true.to_numpy(), subset.probability.to_numpy()
+        base = out / f"{population}_{slug(task)}"
+        calibration_rows.append(
+            {"population": population, "task": task, **calibration_statistics(y, p)}
         )
-        for task in tasks:
-            subset = data[data.task == task]
-            y, p = subset.y_true.to_numpy(), subset.probability.to_numpy()
-            base = out / f"{population}_{slug(task)}"
-            calibration_rows.append(
-                {"population": population, "task": task, **calibration_statistics(y, p)}
-            )
-            fig, axes = plt.subplots(1, 3, figsize=(15, 4))
-            for fold, rows in subset.groupby("fold"):
-                if rows.y_true.nunique() == 2:
-                    fpr, tpr, _ = roc_curve(rows.y_true, rows.probability)
-                    axes[0].plot(fpr, tpr, alpha=0.25, lw=1)
-            if len(np.unique(y)) == 2:
-                fpr, tpr, _ = roc_curve(y, p)
-                axes[0].plot(fpr, tpr, lw=2, label=f"OOF AUROC={roc_auc_score(y, p):.3f}")
-                axes[0].legend(fontsize=8)
-            axes[0].plot([0, 1], [0, 1], "--", color="gray")
-            axes[0].set(xlabel="False positive rate", ylabel="True positive rate", title="ROC")
-            precision, recall, _ = precision_recall_curve(y, p)
-            axes[1].plot(recall, precision, lw=2)
-            axes[1].axhline(y.mean(), ls="--", color="gray")
-            axes[1].set(xlabel="Recall", ylabel="Precision", title="Precision–recall")
-            observed, predicted = calibration_curve(y, p, n_bins=10, strategy="uniform")
-            axes[2].plot(predicted, observed, "o-")
-            axes[2].plot([0, 1], [0, 1], "--", color="gray")
-            axes[2].set(
-                xlabel="Mean predicted probability",
-                ylabel="Observed fraction positive",
-                title="Calibration",
-                xlim=(0, 1),
-                ylim=(0, 1),
-            )
-            fig.suptitle(f"{task} | {population} | n={len(y)}")
-            save_figure(base.with_name(base.name + "_curves"))
-            cm = confusion_matrix(y, p >= 0.5, labels=[0, 1])
-            pd.DataFrame(cm, index=["true_0", "true_1"], columns=["pred_0", "pred_1"]).to_csv(
-                base.with_name(base.name + "_confusion.csv")
-            )
-            plt.figure(figsize=(4, 3.5))
-            sns.heatmap(cm, annot=True, fmt="d", cmap="Blues", cbar=False)
-            plt.xlabel("Predicted class")
-            plt.ylabel("True class")
-            plt.title(task)
-            save_figure(base.with_name(base.name + "_confusion"))
+        fig, axes = plt.subplots(1, 3, figsize=(15, 4))
+        for fold, rows in subset.groupby("fold"):
+            if rows.y_true.nunique() == 2:
+                fpr, tpr, _ = roc_curve(rows.y_true, rows.probability)
+                axes[0].plot(fpr, tpr, alpha=0.25, lw=1)
+        if len(np.unique(y)) == 2:
+            fpr, tpr, _ = roc_curve(y, p)
+            axes[0].plot(fpr, tpr, lw=2, label=f"OOF AUROC={roc_auc_score(y, p):.3f}")
+            axes[0].legend(fontsize=8)
+        axes[0].plot([0, 1], [0, 1], "--", color="gray")
+        axes[0].set(xlabel="False positive rate", ylabel="True positive rate", title="ROC")
+        precision, recall, _ = precision_recall_curve(y, p)
+        axes[1].plot(recall, precision, lw=2)
+        axes[1].axhline(y.mean(), ls="--", color="gray")
+        axes[1].set(xlabel="Recall", ylabel="Precision", title="Precision–recall")
+        observed, predicted = calibration_curve(y, p, n_bins=10, strategy="uniform")
+        axes[2].plot(predicted, observed, "o-")
+        axes[2].plot([0, 1], [0, 1], "--", color="gray")
+        axes[2].set(
+            xlabel="Mean predicted probability",
+            ylabel="Observed fraction positive",
+            title="Calibration",
+            xlim=(0, 1),
+            ylim=(0, 1),
+        )
+        fig.suptitle(f"{task} | {population} | n={len(y)}")
+        save_figure(base.with_name(base.name + "_curves"))
+        cm = confusion_matrix(y, p >= 0.5, labels=[0, 1])
+        pd.DataFrame(cm, index=["true_0", "true_1"], columns=["pred_0", "pred_1"]).to_csv(
+            base.with_name(base.name + "_confusion.csv")
+        )
+        plt.figure(figsize=(4, 3.5))
+        sns.heatmap(cm, annot=True, fmt="d", cmap="Blues", cbar=False)
+        plt.xlabel("Predicted class")
+        plt.ylabel("True class")
+        plt.title(task)
+        save_figure(base.with_name(base.name + "_confusion"))
     pd.DataFrame(calibration_rows).to_csv(out / "calibration_statistics.csv", index=False)

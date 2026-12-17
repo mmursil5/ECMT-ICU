@@ -13,9 +13,9 @@ import torch
 from .clinical_graph import graph_from_training
 from .config import arguments
 from .data_loader import encode_fold, load_excel
-from .dataset import balance_test, multitask_folds
+from .dataset import multitask_folds
 from .evaluation import METRICS, metrics, plot_evaluation
-from .explainability import explain_fold, plot_importance
+from .explainability import explain_fold, plot_importance, plot_representation_sensitivity
 from .train import predict_components, train_model
 from .utils import seed_all
 
@@ -57,8 +57,8 @@ def main():
     for train, _ in splits:
         if any(len(np.unique(y[train, t])) != 2 for t in range(3)):
             raise ValueError("Too few minority cases for five-fold training with both classes.")
-    metric_rows, prediction_rows, balance_rows = [], [], []
-    all_values, all_x = [], []
+    metric_rows, prediction_rows = [], []
+    all_values, all_x, all_sensitivity = [], [], []
     for fold, (train, test) in enumerate(splits, 1):
         seed_all(a.seed + fold)
         fold_out = out / f"fold_{fold}"
@@ -66,9 +66,6 @@ def main():
         train_x, test_x, cards, vocab = encode_fold(x, train, test, categorical)
         (fold_out / "category_vocabularies.json").write_text(json.dumps(vocab, indent=2))
         np.savez(fold_out / "split_indices.npz", train=train, test=test)
-        selected, status = balance_test(y[test], a.seed + fold)
-        selection = np.zeros(len(test), dtype=bool)
-        selection[selected] = True
         graphs = [
             graph_from_training(train_x, y[train, t], features, task, a, constraints, fold_out)
             for t, task in enumerate(a.outcome_columns)
@@ -77,31 +74,14 @@ def main():
         logits = predict_components(model, test_x, device)[:, :3]
         probability = torch.sigmoid(torch.from_numpy(logits)).numpy()
         for t, task in enumerate(a.outcome_columns):
-            for population, indices in [
-                ("full_oof", np.arange(len(test))),
-                ("balanced_subset", selected),
-            ]:
-                yy, pp = y[test[indices], t], probability[indices, t]
-                metric_rows.append(
-                    {
-                        "fold": fold,
-                        "task": task,
-                        "population": population,
-                        "n": len(yy),
-                        **metrics(yy, pp),
-                    }
-                )
-            yy = y[test[selected], t]
-            balance_rows.append(
+            yy, pp = y[test, t], probability[:, t]
+            metric_rows.append(
                 {
                     "fold": fold,
                     "task": task,
-                    "status": status,
-                    "full_test_n": len(test),
-                    "selected_n": len(selected),
-                    "class_0": int((yy == 0).sum()),
-                    "class_1": int((yy == 1).sum()),
-                    "absolute_imbalance": int(abs((yy == 1).sum() - (yy == 0).sum())),
+                    "population": "full_oof",
+                    "n": len(yy),
+                    **metrics(yy, pp),
                 }
             )
             for i, row in enumerate(test):
@@ -114,19 +94,18 @@ def main():
                         "y_true": int(y[row, t]),
                         "probability": float(probability[i, t]),
                         "prediction": int(probability[i, t] >= 0.5),
-                        "balanced_selected": bool(selection[i]),
                     }
                 )
         if a.shap_method != "none":
-            values, samples = explain_fold(
+            values, samples, sensitivity = explain_fold(
                 model, train_x, test_x, test, features, a, device, fold, fold_out
             )
             all_values.append(values)
             all_x.append(samples)
+            all_sensitivity.append(sensitivity)
         del model
     fold_metrics = pd.DataFrame(metric_rows)
     fold_metrics.to_csv(out / "fold_metrics.csv", index=False)
-    pd.DataFrame(balance_rows).to_csv(out / "test_balance_report.csv", index=False)
     predictions = pd.DataFrame(prediction_rows)
     predictions.to_csv(out / "test_predictions.csv", index=False)
     long = fold_metrics.melt(
@@ -157,16 +136,23 @@ def main():
     plot_evaluation(predictions, a.outcome_columns, out)
     if all_values:
         plot_importance(all_values, all_x, features, a.outcome_columns, out, a.seed)
+        plot_representation_sensitivity(all_sensitivity, features, a.outcome_columns, out)
     (out / "interpretation_notes.txt").write_text(
         "SD is sample SD across five folds, not a confidence interval. AUROC is NaN "
         "when a fold has one class; valid_folds records coverage. Full OOF curves "
-        "pool predictions from different fitted models. Balanced subsets are selected "
-        "using held-out labels and are not estimates of original-population calibration. "
+        "pool predictions from different fitted models. All held-out rows are evaluated; "
+        "no label-based test subset selection is performed. "
         "BCE positive weighting can affect probability calibration. Threshold is fixed "
         "at 0.5. No outer-test tuning or post-hoc calibration is used. Graphs, vocabularies "
         "and weights are learned using training folds only. Private attention masks use "
         "heuristic hybrid DAGs; causal effects are not identified. SHAP explains model "
         "logits, with shared/private decomposition specific to this architecture. "
+        "Representation sensitivity measures latent RMS change after replacing one "
+        "predictor with training-background values, divided by that pathway's "
+        "training-background RMS spread. Near-constant reference pathways are "
+        "reported as undefined (NaN). It is a predictive perturbation analysis, "
+        "not a causal effect or a SHAP attribution. SHAP and sensitivity use sampled "
+        "full-OOF patients, with training-only backgrounds. "
         "Categorical SHAP colors represent fold-local arbitrary codes. A graph-isolated "
         "outcome yields no feature contribution through its private pathway. "
         "All five model checkpoints are saved; no final all-data refit is performed.\n"

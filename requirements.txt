@@ -1,0 +1,11 @@
+# Direct dependencies for Python 3.12 and the default PC + permutation pipeline
+numpy==2.3.5
+pandas==2.2.3
+openpyxl==3.1.5
+torch==2.8.0
+scipy==1.17.0
+scikit-learn==1.8.0
+matplotlib==3.10.8
+seaborn==0.13.2
+networkx==3.7
+causal-learn==0.1.4.3

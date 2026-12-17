@@ -1,0 +1,17 @@
+{
+  "tiers": {
+    "Age": 0,
+    "IsChronicDialysis": 1,
+    "SurgeryType": 2,
+    "RespiratoryRate": 2,
+    "GCSTotal": 2
+  },
+  "required_edges": [
+    ["GCSTotal", "mortality"],
+    ["SurgeryType", "prolonged_stay"],
+    ["RespiratoryRate", "organ_support"]
+  ],
+  "forbidden_edges": [
+    ["RespiratoryRate", "SurgeryType"]
+  ]
+}

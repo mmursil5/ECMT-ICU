@@ -26,6 +26,8 @@ METRICS = ["accuracy", "precision", "recall", "f1", "auroc", "brier"]
 
 
 def metrics(y, probability):
+    if len(y) == 0:
+        return dict.fromkeys(METRICS, np.nan)
     pred = probability >= 0.5
     return dict(
         accuracy=accuracy_score(y, pred),

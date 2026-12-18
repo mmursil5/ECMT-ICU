@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import sys
 from pathlib import Path
 
@@ -47,28 +48,28 @@ def arguments():
         default=None,
         help="Override automatic detection; pass no values for all continuous.",
     )
-    p.add_argument("--output_dir", default="icu_multitask_outputs")
+    p.add_argument("--output_dir", default="ecmt_manuscript_outputs")
     p.add_argument("--epochs", type=int, default=30)
-    p.add_argument("--batch_size", type=int, default=64)
-    p.add_argument("--learning_rate", type=float, default=3e-4)
+    p.add_argument("--batch_size", type=int, default=128)
+    p.add_argument("--learning_rate", type=float, default=1e-3)
     p.add_argument("--weight_decay", type=float, default=1e-4)
     p.add_argument("--dropout", type=float, default=0.15)
-    p.add_argument("--embedding_dim", type=int, default=32)
+    p.add_argument("--embedding_dim", type=int, default=64)
     p.add_argument("--num_heads", type=int, default=4)
-    p.add_argument("--transformer_layers", type=int, default=2)
-    p.add_argument("--private_layers", type=int, default=2)
-    p.add_argument("--pos_weight", nargs=3, type=float, default=None)
-    p.add_argument("--no_class_weight", action="store_true")
-    p.add_argument("--uncertainty_weighting", action="store_true")
-    p.add_argument("--graph_method", choices=["pc", "association"], default="pc")
-    p.add_argument("--ci_test", choices=["fisherz", "kci"], default="fisherz")
-    p.add_argument("--graph_alpha", type=float, default=0.05)
+    p.add_argument("--transformer_layers", type=int, default=3)
+    p.add_argument("--hidden_dim", type=int, default=128)
+    p.add_argument("--lambda_graph", type=float, default=0.05)
+    p.add_argument("--inner_folds", type=int, default=5)
+    p.add_argument("--learning_rates", nargs="+", type=float)
+    p.add_argument("--flow_permutations", type=int, default=16)
+    p.add_argument("--flow_samples", type=int, default=16)
+    p.add_argument("--empty_graph_policy", choices=["error", "uniform"], default="uniform")
+    p.add_argument("--graph_alpha", type=float, default=0.01)
     p.add_argument(
         "--clinical_constraints",
         type=Path,
         default=None,
-        help='JSON: {"tiers":{"age":0}, "required_edges":[["age","mortality"]], '
-        '"forbidden_edges":[["x","y"]]}. Exact column names required.',
+        help="Optional JSON with aliases, timing exceptions and conditional directions (Table S2).",
     )
     p.add_argument(
         "--shap_method", choices=["permutation", "kernel", "none"], default="permutation"
@@ -88,11 +89,12 @@ def arguments():
     del a.config
     positive = [
         a.epochs,
+        a.flow_samples,
         a.batch_size,
         a.embedding_dim,
         a.num_heads,
         a.transformer_layers,
-        a.private_layers,
+        a.hidden_dim,
         a.threads,
         a.shap_samples,
         a.shap_background,
@@ -104,8 +106,12 @@ def arguments():
         p.error("Invalid dropout or graph_alpha.")
     if a.learning_rate <= 0 or a.weight_decay < 0:
         p.error("learning_rate must be positive and weight_decay nonnegative.")
-    if a.pos_weight is not None and min(a.pos_weight) <= 0:
-        p.error("All positive class weights must be positive.")
-    if a.pos_weight is not None and a.no_class_weight:
-        p.error("Choose explicit pos_weight or no_class_weight, not both.")
+    if not math.isfinite(a.lambda_graph) or a.lambda_graph < 0:
+        p.error("lambda_graph must be finite and nonnegative.")
+    if a.inner_folds < 2 or a.flow_permutations < 0:
+        p.error("Use at least two inner folds and a nonnegative flow permutation count.")
+    if not a.learning_rates:
+        a.learning_rates = list(dict.fromkeys([a.learning_rate, 0.0003]))
+    if any(not math.isfinite(v) or v <= 0 for v in a.learning_rates):
+        p.error("All grid learning rates must be positive and finite.")
     return a

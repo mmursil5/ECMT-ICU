@@ -1,78 +1,134 @@
-"""ECMT-ICU shared and graph-masked private pathways and multitask objective."""
+"""Shared FT-Transformer, graph-derived contexts and soft attention regularization."""
 
 from __future__ import annotations
 
+import networkx as nx
 import torch
 from torch import nn
 
-from .feature_transformer import FeatureTokenizer, ResidualBlock, transformer
+from .feature_transformer import EncoderBlock, FeatureTokenizer, ResidualBlock
+
+
+def graph_priors(features, outcomes, graphs, empty_policy="error"):
+    """Return fixed task weights [3,d], union support [d,d] and any fallback tasks.
+
+    Relevance is inverse directed distance to the outcome. Support for the
+    regularizer uses direct predictor pairs in either orientation, across DAGs.
+    These conventions resolve unspecified details in Eqs. 12 and 25.
+    """
+    features, outcomes = list(features), list(outcomes)
+    index = {name: i for i, name in enumerate(features)}
+    n = len(index)
+    if not n or n != len(features) or set(features) & set(outcomes):
+        raise ValueError("Predictors must be unique, nonempty and exclude outcomes.")
+    if len(graphs) != 3 or len(outcomes) != 3 or len(set(outcomes)) != 3:
+        raise ValueError("Supply one training DAG for each of three distinct outcomes.")
+    if empty_policy not in {"error", "uniform"}:
+        raise ValueError("Unknown empty-graph policy.")
+    raw = torch.zeros(3, n)
+    support = torch.zeros(n, n, dtype=torch.bool)
+    fallback = []
+    for t, (name, graph) in enumerate(zip(outcomes, graphs)):
+        if set(graph) != set(features) | {name} or not nx.is_directed_acyclic_graph(graph):
+            raise ValueError(f"Expected a DAG on all predictors and {name} only.")
+        distance = nx.single_source_shortest_path_length(graph.reverse(copy=False), name)
+        for f, j in index.items():
+            if f in distance:
+                raw[t, j] = 1.0 / distance[f]
+        if not raw[t].any():
+            if empty_policy == "error":
+                raise ValueError(
+                    f"No ancestors for {name}. Review the training DAG or "
+                    "explicitly opt into --empty_graph_policy uniform."
+                )
+            fallback.append(name)
+            raw[t].fill_(1.0)
+        for u, v in graph.edges:
+            if u in index and v in index:
+                i, j = index[u], index[v]
+                support[i, j] = support[j, i] = True
+    return raw / raw.sum(1, keepdim=True), support, fallback
+
+
+def attention_penalty(attention, unsupported):
+    """Average unsupported mass per predictor query, patient and head."""
+    # No row or column for CLS. The diagonal is exempt in unsupported.
+    return (attention[:, :, 1:, 1:] * unsupported).sum(-1).mean()
 
 
 class SharedPrivateFTTransformer(nn.Module):
-    """Global attention + three graph-masked private encoders; additive logit fusion.
-
-    Private attention reads parent tokens only (plus self). Each graph has its own
-    learnable outcome-query token; no true outcome values are ever model inputs.
-    Graph masks apply before global feature mixing in the private pathways.
-    The shared pathway remains unrestricted; priors constrain private interactions,
-    not every possible dependence of the combined prediction.
-    """
+    """Input [B,d]. Returns three logits, optionally the differentiable graph loss."""
 
     def __init__(self, features, cardinalities, graphs, a):
         super().__init__()
-        dim = a.embedding_dim
-        self.tokenizer = FeatureTokenizer(len(features), cardinalities, dim)
-        self.cls = nn.Parameter(torch.randn(1, 1, dim) * 0.02)
-        self.queries = nn.Parameter(torch.randn(3, 1, dim) * 0.02)
-        self.shared_encoder = transformer(dim, a.num_heads, a.transformer_layers, a.dropout)
-        self.shared_projection = ResidualBlock(dim, a.dropout)
-        self.private_encoders = nn.ModuleList(
-            [transformer(dim, a.num_heads, a.private_layers, a.dropout) for _ in range(3)]
+        d, h, p = a.embedding_dim, a.hidden_dim, a.dropout
+        weights, support, self.fallback_tasks = graph_priors(
+            features,
+            a.outcome_columns,
+            graphs,
+            a.empty_graph_policy,
         )
-        self.private_blocks = nn.ModuleList([ResidualBlock(dim, a.dropout) for _ in range(3)])
-        self.shared_heads = nn.ModuleList([nn.Linear(dim, 1) for _ in range(3)])
-        self.private_heads = nn.ModuleList([nn.Linear(dim, 1, bias=False) for _ in range(3)])
-        self.gates = nn.Parameter(torch.zeros(3))
-        for t, graph in enumerate(graphs):
-            names = list(features) + [a.outcome_columns[t]]
-            mask = torch.ones(len(names), len(names), dtype=torch.bool)
-            mask.fill_diagonal_(False)
-            lookup = {name: j for j, name in enumerate(names)}
-            for parent, child in graph.edges:
-                mask[lookup[child], lookup[parent]] = False
-            self.register_buffer(f"mask_{t}", mask)
+        self.register_buffer("context_weights", weights)
+        self.register_buffer("pair_support", support)
+        self.tokenizer = FeatureTokenizer(len(features), cardinalities, d)
+        self.cls = nn.Parameter(torch.randn(1, 1, d) * 0.02)
+        self.shared_encoder = nn.ModuleList(
+            EncoderBlock(d, a.num_heads, h, p) for _ in range(a.transformer_layers)
+        )
+        self.shared_projection = ResidualBlock(d, h, p)
+        self.private_projections = nn.ModuleList(nn.Linear(d, d) for _ in range(3))
+        self.private_blocks = nn.ModuleList(ResidualBlock(d, h, p) for _ in range(3))
+        self.fusions = nn.ModuleList(
+            nn.Sequential(nn.Linear(2 * d, h), nn.GELU(), nn.Dropout(p), nn.Linear(h, d))
+            for _ in range(3)
+        )
+        self.heads = nn.ModuleList(nn.Linear(d, 1) for _ in range(3))
 
-    def forward(self, x, components=False):
+    def forward(self, x, *, return_graph_loss=False):
         tokens = self.tokenizer(x)
-        cls = self.cls.expand(x.shape[0], -1, -1)
-        shared = self.shared_projection(self.shared_encoder(torch.cat([cls, tokens], 1))[:, 0])
-        shared_logits, private_logits = [], []
+        encoded = torch.cat((self.cls.expand(x.size(0), -1, -1), tokens), dim=1)
+        penalties = []
+        if return_graph_loss:
+            unsupported = ~self.pair_support
+            unsupported.fill_diagonal_(False)
+        for block in self.shared_encoder:
+            encoded, attention = block(encoded, need_weights=return_graph_loss)
+            if return_graph_loss:
+                penalties.append(attention_penalty(attention, unsupported))
+        shared = self.shared_projection(encoded[:, 0])  # Eq. 11
+        contexts = torch.einsum("td,bdk->btk", self.context_weights, encoded[:, 1:])  # Eqs. 12–13
+        logits = []
         for t in range(3):
-            query = self.queries[t : t + 1].expand(x.shape[0], -1, -1)
-            private = self.private_encoders[t](
-                torch.cat([tokens, query], 1), mask=getattr(self, f"mask_{t}")
-            )[:, -1]
-            private = self.private_blocks[t](private)
-            shared_logits.append(self.shared_heads[t](shared).squeeze(-1))
-            private_logits.append(
-                torch.sigmoid(self.gates[t]) * self.private_heads[t](private).squeeze(-1)
-            )
-        s, p = torch.stack(shared_logits, 1), torch.stack(private_logits, 1)
-        return (s + p, s, p) if components else s + p
+            u = self.private_projections[t](shared + contexts[:, t])  # Eq. 14
+            private = self.private_blocks[t](u)  # Eqs. 15–16
+            fused = self.fusions[t](torch.cat((shared, private), dim=-1))
+            logits.append(self.heads[t](fused))  # Eqs. 17–18
+        scores = torch.cat(logits, dim=1)
+        if return_graph_loss:
+            return scores, torch.stack(penalties).mean()
+        return scores
 
 
 class MultitaskBCE(nn.Module):
-    def __init__(self, positive_weights, uncertainty=False):
+    """Equal task weights with a per-task observed-label denominator (Eqs. 22–25)."""
+
+    def __init__(self, positive_weights, lambda_graph=0.05):
         super().__init__()
         self.bce = nn.BCEWithLogitsLoss(pos_weight=positive_weights, reduction="none")
-        self.uncertainty = uncertainty
-        self.log_variances = nn.Parameter(torch.zeros(3), requires_grad=uncertainty)
+        self.lambda_graph = lambda_graph
 
-    def forward(self, logits, targets):
-        # Positive weights derive only from the training fold. Task-wise BCE is
-        # averaged across rows, then combined; no focal loss or resampling occurs.
-        losses = self.bce(logits, targets).mean(0)
-        if self.uncertainty:
-            s = self.log_variances.clamp(-5, 5)
-            return (torch.exp(-s) * losses + s).mean()
-        return losses.mean()
+    def classification_loss(self, logits, targets, mask=None):
+        observed = ~torch.isnan(targets)
+        if mask is not None:
+            if mask.shape != targets.shape:
+                raise ValueError("Outcome availability must have the same shape as labels.")
+            observed = observed & mask.bool()
+        # Avoid NaNs before computing BCE, including its backward pass.
+        safe = targets.masked_fill(~observed, 0).to(logits.dtype)
+        losses = self.bce(logits, safe).masked_fill(~observed, 0)
+        counts = observed.sum(dim=0)
+        per_task = losses.sum(dim=0) / counts.clamp_min(1)
+        return per_task.sum() / (counts > 0).sum().clamp_min(1)
+
+    def forward(self, logits, targets, graph_loss, mask=None):
+        return self.classification_loss(logits, targets, mask) + self.lambda_graph * graph_loss

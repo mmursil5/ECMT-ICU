@@ -27,22 +27,37 @@ class FeatureTokenizer(nn.Module):
         )
 
 
-def transformer(dim, heads, layers, dropout):
-    block = nn.TransformerEncoderLayer(
-        dim, heads, dim * 4, dropout, activation="gelu", batch_first=True, norm_first=True
-    )
-    return nn.TransformerEncoder(block, layers, norm=nn.LayerNorm(dim), enable_nested_tensor=False)
+class EncoderBlock(nn.Module):
+    """Pre-LN attention and feed-forward residuals (Eqs. 4–7)."""
+
+    def __init__(self, dim, heads, hidden, dropout):
+        super().__init__()
+        self.norm1 = nn.LayerNorm(dim)
+        # Dropout follows MHA, never the softmax probabilities in the penalty.
+        self.attention = nn.MultiheadAttention(dim, heads, batch_first=True, dropout=0.0)
+        self.norm2 = nn.LayerNorm(dim)
+        self.ffn = nn.Sequential(nn.Linear(dim, hidden), nn.GELU(), nn.Linear(hidden, dim))
+        self.dropout = nn.Dropout(dropout)
+
+    def forward(self, x, need_weights):
+        u = self.norm1(x)
+        update, attention = self.attention(
+            u, u, u, need_weights=need_weights, average_attn_weights=False
+        )
+        x = x + self.dropout(update)
+        x = x + self.dropout(self.ffn(self.norm2(x)))
+        return x, attention
 
 
 class ResidualBlock(nn.Module):
-    def __init__(self, dim, dropout):
+    def __init__(self, dim, hidden, dropout):
         super().__init__()
         self.net = nn.Sequential(
             nn.LayerNorm(dim),
-            nn.Linear(dim, dim * 2),
+            nn.Linear(dim, hidden),
             nn.GELU(),
             nn.Dropout(dropout),
-            nn.Linear(dim * 2, dim),
+            nn.Linear(hidden, dim),
         )
 
     def forward(self, x):

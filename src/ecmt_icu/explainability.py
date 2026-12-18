@@ -1,4 +1,4 @@
-"""Full-OOF logit SHAP and shared/private latent representation sensitivity."""
+"""Fused logit SHAP and permutation sensitivity of the shared and private vectors."""
 
 from __future__ import annotations
 
@@ -10,21 +10,14 @@ import seaborn as sns
 import torch
 
 from .plotting import plt, save_figure
-from .train import predict_components
+from .train import predict_logits
 from .utils import slug
 
 LOG = logging.getLogger("icu")
 
 
-def representation_sensitivity(model, samples, background, features, tasks, device, fold, out):
-    """Replace one feature at a time with training-background values.
-
-    Measure mean per-patient RMS change in the shared latent and each private
-    latent, before their output heads. Average over every sampled background
-    donor. Divide by each pathway's training-background RMS spread for a
-    dimensionless comparison. These are representation perturbation responses,
-    not SHAP values, directional effects, or identified causal effects.
-    """
+def representation_sensitivity(model, samples, features, tasks, device, fold, out, rng):
+    """Permute one test feature across admissions and measure relative latent RMS change."""
     pathways = ["shared"] + [f"private:{task}" for task in tasks]
     modules = [model.shared_projection] + list(model.private_blocks)
     captured, handles = {}, []
@@ -32,6 +25,7 @@ def representation_sensitivity(model, samples, background, features, tasks, devi
     def capture(name):
         def hook(module, inputs, output):
             captured[name] = output.detach().cpu().numpy()
+
         return hook
 
     def representations(data):
@@ -39,7 +33,9 @@ def representation_sensitivity(model, samples, background, features, tasks, devi
         with torch.no_grad():
             for start in range(0, len(data), 256):
                 captured.clear()
-                model(torch.as_tensor(data[start:start + 256], dtype=torch.float32, device=device))
+                model(
+                    torch.as_tensor(data[start : start + 256], dtype=torch.float32, device=device)
+                )
                 chunks.append(np.stack([captured[name] for name in pathways], axis=1))
         return np.concatenate(chunks)
 
@@ -48,24 +44,27 @@ def representation_sensitivity(model, samples, background, features, tasks, devi
         for name, module in zip(pathways, modules):
             handles.append(module.register_forward_hook(capture(name)))
         baseline = representations(samples)
-        reference = representations(background)
-        spread = np.sqrt(np.mean((reference - reference.mean(axis=0)) ** 2, axis=(0, 2)))
-        n_background = len(background)
-        baseline = np.repeat(baseline, n_background, axis=0)
+        spread = np.sqrt(np.mean((baseline - baseline.mean(axis=0)) ** 2, axis=(0, 2)))
         rows = []
         for j, feature in enumerate(features):
-            perturbed = np.repeat(samples, n_background, axis=0)
-            perturbed[:, j] = np.tile(background[:, j], len(samples))
-            change = np.sqrt(np.mean((representations(perturbed) - baseline) ** 2, axis=2)).mean(axis=0)
+            perturbed = samples.copy()
+            perturbed[:, j] = rng.permutation(samples[:, j])
+            change = np.sqrt(np.mean((representations(perturbed) - baseline) ** 2, axis=2)).mean(
+                axis=0
+            )
             for k, pathway in enumerate(pathways):
-                rows.append({
-                    "fold": fold,
-                    "feature": feature,
-                    "pathway": pathway,
-                    "mean_rms_change": float(change[k]),
-                    "reference_rms_spread": float(spread[k]),
-                    "relative_rms_change": float(change[k] / spread[k]) if spread[k] > 1e-7 else np.nan,
-                })
+                rows.append(
+                    {
+                        "fold": fold,
+                        "feature": feature,
+                        "pathway": pathway,
+                        "mean_rms_change": float(change[k]),
+                        "reference_rms_spread": float(spread[k]),
+                        "relative_rms_change": float(change[k] / spread[k])
+                        if spread[k] > 1e-7
+                        else np.nan,
+                    }
+                )
     finally:
         for handle in handles:
             handle.remove()
@@ -79,13 +78,12 @@ def permutation_shap(predict, background, samples, permutations, seed):
 
     For each permutation, a path goes from one background row to the explained
     row. Consecutive prediction differences are allocated to the introduced
-    feature. All nine output channels use identical paths, so total SHAP equals
-    shared SHAP plus private SHAP, up to floating-point error.
+    feature for each of the three fused outcome logits.
     """
     rng = np.random.default_rng(seed)
     n, d = samples.shape
-    values = np.zeros((n, d, 9))
-    expected = np.zeros((n, 9))
+    values = np.zeros((n, d, 3))
+    expected = np.zeros((n, 3))
     for i, sample in enumerate(samples):
         for _ in range(permutations):
             order = rng.permutation(d)
@@ -105,7 +103,7 @@ def explain_fold(model, train_x, test_x, rows, features, a, device, fold, out):
     selected = rng.choice(len(test_x), min(a.shap_samples, len(test_x)), replace=False)
     bg = train_x[rng.choice(len(train_x), min(a.shap_background, len(train_x)), replace=False)]
     samples = test_x[selected]
-    predict = lambda z: predict_components(model, np.asarray(z, dtype=np.float32), device)
+    predict = lambda z: predict_logits(model, np.asarray(z, dtype=np.float32), device)
     method = a.shap_method
     if method == "kernel":
         try:
@@ -119,10 +117,10 @@ def explain_fold(model, train_x, test_x, rows, features, a, device, fold, out):
                 silent=True,
             )
             values = np.stack(raw, axis=-1) if isinstance(raw, list) else np.asarray(raw)
-            if values.shape != (len(samples), len(features), 9):
+            if values.shape != (len(samples), len(features), 3):
                 raise ValueError(f"Unexpected SHAP shape {values.shape}")
-            expected = np.broadcast_to(np.asarray(explainer.expected_value), (len(samples), 9))
-        except Exception as exc:
+            expected = np.broadcast_to(np.asarray(explainer.expected_value), (len(samples), 3))
+        except (ImportError, RuntimeError, ValueError, TypeError, np.linalg.LinAlgError) as exc:
             LOG.warning("KernelSHAP failed (%s); using permutation Shapley estimator.", exc)
             method = "permutation"
     if method == "permutation":
@@ -137,14 +135,12 @@ def explain_fold(model, train_x, test_x, rows, features, a, device, fold, out):
         row_ids=rows[selected],
         feature_names=np.array(features),
         method=method,
-        output_order=np.array(
-            [f"{c}:{t}" for c in ["total", "shared", "private"] for t in a.outcome_columns]
-        ),
+        output_order=np.array(a.outcome_columns),
     )
     residual = np.max(np.abs(values.sum(1) + expected - predict(samples)))
     LOG.info("Fold %d SHAP local-accuracy max residual %.3g", fold, residual)
     sensitivity = representation_sensitivity(
-        model, samples, bg, features, a.outcome_columns, device, fold, out
+        model, samples, features, a.outcome_columns, device, fold, out, rng
     )
     return values, samples, sensitivity
 
@@ -198,26 +194,18 @@ def plot_importance(all_values, all_x, features, tasks, out, seed):
     values, x = np.concatenate(all_values), np.concatenate(all_x)
     rows = []
     for t, task in enumerate(tasks):
-        for c, component in enumerate(["total", "shared", "private"]):
-            importance = np.abs(values[:, :, c * 3 + t]).mean(0)
-            for feature, value in zip(features, importance):
-                rows.append(
-                    {
-                        "task": task,
-                        "component": component,
-                        "feature": feature,
-                        "mean_abs_shap": value,
-                    }
-                )
-            beeswarm(
-                values[:, :, c * 3 + t],
-                x,
-                features,
-                f"{task}: {component}",
-                out / f"{slug(task)}_{component}_shap_beeswarm",
-                seed,
-            )
+        beeswarm(
+            values[:, :, t],
+            x,
+            features,
+            f"{task}: fused output",
+            out / f"{slug(task)}_total_shap_beeswarm",
+            seed,
+        )
         total = np.abs(values[:, :, t]).mean(0)
+        rows.extend(
+            dict(task=task, feature=f, mean_abs_shap=float(v)) for f, v in zip(features, total)
+        )
         order = np.argsort(total)[-min(20, len(features)) :]
         plt.figure(figsize=(8, max(4, len(order) * 0.3)))
         plt.barh([features[j] for j in order], total[order], color="#417c9e")
@@ -226,21 +214,7 @@ def plot_importance(all_values, all_x, features, tasks, out, seed):
         save_figure(out / f"{slug(task)}_feature_importance")
     table = pd.DataFrame(rows)
     table.to_csv(out / "feature_importance_summary.csv", index=False)
-    heat = table.assign(channel=lambda d: d.task + ":" + d.component).pivot(
-        index="feature", columns="channel", values="mean_abs_shap"
-    )
-    order = heat.sum(axis=1).sort_values(ascending=False).index
-    # All features remain in the CSV; this is a display limit, not feature selection.
-    plt.figure(figsize=(13, max(5, min(40, len(order)) * 0.32)))
-    sns.heatmap(
-        heat.loc[order[:40]], cmap="mako", linewidths=0.3, cbar_kws={"label": "Mean |SHAP| (logit)"}
-    )
-    plt.title("Shared and private pathway importance across held-out folds")
-    save_figure(out / "shared_vs_private_importance")
-    # Shared pathway attribution and overlap across tasks are different concepts.
-    task_imp = table[table.component == "total"].pivot(
-        index="feature", columns="task", values="mean_abs_shap"
-    )
+    task_imp = table.pivot(index="feature", columns="task", values="mean_abs_shap")
     normalized = task_imp.div(task_imp.sum(axis=0).replace(0, np.nan), axis=1).fillna(0)
     overlap = normalized.copy()
     overlap["common_overlap_min"] = normalized.min(axis=1)
@@ -271,10 +245,17 @@ def plot_representation_sensitivity(all_sensitivity, features, tasks, out):
     # A constant reference pathway has undefined relative sensitivity, shown gray.
     plt.gca().set_facecolor("#dddddd")
     sns.heatmap(
-        heat, mask=heat.isna(), cmap="mako", vmin=0, annot=True, fmt=".2f",
-        cbar_kws={"label": "Mean latent RMS change / training-reference RMS spread"},
+        heat,
+        mask=heat.isna(),
+        cmap="mako",
+        vmin=0,
+        annot=True,
+        fmt=".2f",
+        cbar_kws={"label": "Mean latent RMS change / sample RMS spread"},
     )
     plt.xlabel("Representation pathway")
-    plt.ylabel("Predictor replaced with training-background values")
-    plt.title("Representation-sensitivity analysis\nFull-OOF sample; gray = undefined reference spread")
+    plt.ylabel("Predictor permuted across held-out rows")
+    plt.title(
+        "Representation-sensitivity analysis\nFull-OOF sample; gray = undefined reference spread"
+    )
     save_figure(out / "representation_sensitivity_heatmap")

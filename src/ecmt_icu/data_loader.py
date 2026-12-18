@@ -1,4 +1,4 @@
-"""Validate a single worksheet and fit categorical vocabularies on training rows."""
+"""Validate the workbook without fitting any transformations."""
 
 from __future__ import annotations
 
@@ -18,10 +18,12 @@ def load_excel(a):
     if set(a.drop_columns) & set(a.outcome_columns):
         raise ValueError("Cannot drop outcome columns.")
     ydf = df[a.outcome_columns]
-    if ydf.isna().any().any() or not ydf.isin([0, 1]).all().all():
-        raise ValueError("Every outcome must be nonmissing and coded 0/1.")
-    y = ydf.to_numpy(dtype=np.int64)
-    if len(y) < 10 or any(len(np.unique(y[:, t])) != 2 for t in range(3)):
+    if not (ydf.isna() | ydf.isin([0, 1])).all().all():
+        raise ValueError("Observed outcomes must be coded 0/1.")
+    y = ydf.to_numpy(dtype=np.float32, na_value=np.nan)
+    if np.isnan(y).all(axis=1).any():
+        raise ValueError("Exclude rows with no observed outcomes before training.")
+    if len(y) < 10 or not ((y == 0).any(0) & (y == 1).any(0)).all():
         raise ValueError("Need at least 10 independent rows and both classes per task.")
     x = df.drop(columns=a.outcome_columns + a.drop_columns).copy()
     if x.shape[1] == 0 or x.isna().any().any():
@@ -30,11 +32,7 @@ def load_excel(a):
         cats = [
             c
             for c in x
-            if (
-                not pd.api.types.is_numeric_dtype(x[c])
-                or pd.api.types.is_bool_dtype(x[c])
-                or set(x[c].unique()) <= {0, 1}
-            )
+            if (not pd.api.types.is_numeric_dtype(x[c]) or pd.api.types.is_bool_dtype(x[c]))
         ]
     else:
         cats = a.categorical_columns
@@ -52,22 +50,3 @@ def load_excel(a):
                 raise ValueError(f"Nonfinite or float32-unrepresentable predictor: {c}")
     # Original feature order is retained, with no feature selection or transforms.
     return x, y, [x.columns.get_loc(c) for c in cats]
-
-
-def encode_fold(x, train, test, categorical_indices):
-    """Vocabulary fit on training rows only; unseen levels use reserved index zero."""
-    train_x = np.empty((len(train), x.shape[1]), dtype=np.float32)
-    test_x = np.empty((len(test), x.shape[1]), dtype=np.float32)
-    cardinalities, vocabularies = {}, {}
-    for j, name in enumerate(x.columns):
-        if j in categorical_indices:
-            levels = list(pd.unique(x.iloc[train, j]))
-            mapping = {value: k + 1 for k, value in enumerate(levels)}
-            train_x[:, j] = x.iloc[train, j].map(mapping).to_numpy()
-            test_x[:, j] = x.iloc[test, j].map(mapping).fillna(0).to_numpy()
-            cardinalities[j] = len(levels) + 1
-            vocabularies[name] = [str(v) for v in levels]
-        else:
-            train_x[:, j] = x.iloc[train, j].to_numpy(dtype=np.float32)
-            test_x[:, j] = x.iloc[test, j].to_numpy(dtype=np.float32)
-    return train_x, test_x, cardinalities, vocabularies

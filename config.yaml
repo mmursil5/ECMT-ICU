@@ -1,13 +1,24 @@
-# Set the path to your local ICU workbook.
+# Input predictors must be analysis-ready. Missing binary outcomes are supported.
 excel_path: null
 sheet_name: Sheet1
 outcome_columns: [mortality, prolonged_stay, organ_support]
-output_dir: icu_multitask_outputs
+output_dir: ecmt_manuscript_outputs
 
+embedding_dim: 64
+hidden_dim: 128
+num_heads: 4
+transformer_layers: 3
+dropout: 0.15
 epochs: 30
-batch_size: 64
-learning_rate: 0.0003
-graph_method: pc
-clinical_constraints: null
+batch_size: 128
+learning_rate: 0.001
+weight_decay: 0.0001
+lambda_graph: 0.05
+graph_alpha: 0.01
+clinical_constraints: constraints.json
+empty_graph_policy: uniform
 shap_method: permutation
 seed: 42
+inner_folds: 5
+flow_permutations: 16
+flow_samples: 16
